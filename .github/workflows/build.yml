@@ -3,13 +3,24 @@ name: Build and push
 on:
   workflow_dispatch:
 
+env:
+  IMAGE: adbrosaci/php
+
 jobs:
+  # Builds each PHP version natively on amd64 and arm64 runners and pushes
+  # the images by digest only (no tag yet).
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.1", "8.2", "8.3", "8.4", "8.5"]
+        php: &php-versions ["8.1", "8.2", "8.3", "8.4", "8.5"]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
 
@@ -20,12 +31,64 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           build-args: PHP_VERSION=${{ matrix.php }}
-          tags: adbrosaci/php:${{ matrix.php }}
-          push: true
-          cache-from: type=gha,scope=php-${{ matrix.php }}
-          cache-to: type=gha,scope=php-${{ matrix.php }},mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=php-${{ matrix.php }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=php-${{ matrix.php }}-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.php }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Combines the per-arch digests into one multi-arch tag per PHP version.
+  merge:
+    needs: build
+    # Run even when some builds failed, so versions that built fine still get tagged.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: *php-versions
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.php }}-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          # Never publish a partial (single-arch) tag when one of the builds failed.
+          count=$(ls | wc -l)
+          if [ "$count" -ne 2 ]; then
+            echo "::error::Expected 2 digests for PHP ${{ matrix.php }}, found $count"
+            exit 1
+          fi
+          docker buildx imagetools create -t "$IMAGE:${{ matrix.php }}" \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Inspect image
+        run: docker buildx imagetools inspect "$IMAGE:${{ matrix.php }}"

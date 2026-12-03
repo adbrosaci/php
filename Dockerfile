@@ -39,7 +39,7 @@ RUN pecl install amqp && docker-php-ext-enable amqp
 RUN docker-php-ext-configure gd --with-freetype --with-jpeg --with-webp \
     && docker-php-ext-install -j$(nproc) gd
 
-RUN docker-php-ext-configure ldap --with-libdir=lib/x86_64-linux-gnu/ \
+RUN docker-php-ext-configure ldap --with-libdir=lib/$(dpkg-architecture --query DEB_BUILD_MULTIARCH)/ \
     && docker-php-ext-install -j$(nproc) ldap
 
 WORKDIR /var/www/html
